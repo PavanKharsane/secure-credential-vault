@@ -1,0 +1,13 @@
+venv/
+__pycache__/
+.pytest_cache/
+*.py[cod]
+*.tmp
+.env
+.env.*
+storage/
+*.dpapi
+storage_acl_backup.txt
+logs/
+*.log
+*.sql.gz

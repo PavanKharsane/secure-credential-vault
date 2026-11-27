@@ -1,0 +1,240 @@
+import time
+from collections import defaultdict, deque
+from typing import Optional
+
+from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.responses import HTMLResponse
+from pydantic import BaseModel, Field
+
+from app.audit_logger import log_credential_access, read_audit_events
+from app.auth import bootstrap_token, require_local_admin
+from app.credential_store import (
+    delete_credential,
+    list_credentials,
+    retrieve_credential,
+    store_credential,
+)
+from app.database import update_database_password, verify_database_connection
+from app.password_generator import generate_password
+
+
+app = FastAPI(
+    title="Secure Credential Vault",
+    docs_url="/docs",
+    redoc_url=None,
+)
+
+_rate_state: dict[str, deque] = defaultdict(deque)
+
+
+@app.middleware("http")
+async def local_rate_limit(request: Request, call_next):
+    if request.url.path in {"/auth/bootstrap", "/credentials"} and request.method in {"POST", "PUT"}:
+        client = request.client.host if request.client else "unknown"
+        now = time.monotonic()
+        window = _rate_state[client]
+        while window and now - window[0] > 60:
+            window.popleft()
+        if len(window) >= 20:
+            log_credential_access("*", "failure", requester=client,
+                                  operation="rate_limit", failure_category="rate_limited")
+            raise HTTPException(status_code=429, detail="Too many requests.")
+        window.append(now)
+    return await call_next(request)
+
+
+class CredentialCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=128)
+    username: str = Field(min_length=1, max_length=256)
+    password: Optional[str] = Field(default=None, min_length=1, max_length=4096)
+
+
+class CredentialUpdate(BaseModel):
+    username: Optional[str] = Field(default=None, min_length=1, max_length=256)
+    password: Optional[str] = Field(default=None, min_length=1, max_length=4096)
+
+
+@app.get("/health")
+def health():
+    return {"status": "ok", "database_required": True}
+
+
+@app.post("/auth/bootstrap")
+def auth_bootstrap(request: Request):
+    if request.client and request.client.host not in {"127.0.0.1", "localhost", "::1"}:
+        log_credential_access("*", "failure", requester="api",
+                              operation="authorization", failure_category="unauthorized")
+        raise HTTPException(status_code=403, detail="Local access only.")
+    try:
+        token = bootstrap_token()
+    except HTTPException:
+        raise
+    except Exception:
+        log_credential_access("*", "failure", requester="api",
+                              operation="authorization", failure_category="key_protection_failure")
+        raise HTTPException(status_code=500, detail="Authentication could not be initialized.")
+    return {"token": token, "warning": "This token is shown once. Keep it out of logs and browser storage."}
+
+
+@app.get("/credentials", dependencies=[Depends(require_local_admin)])
+def credentials():
+    try:
+        return {"credentials": list_credentials()}
+    except Exception:
+        raise HTTPException(status_code=500, detail="Credential metadata could not be loaded.")
+
+
+@app.post("/credentials", dependencies=[Depends(require_local_admin)])
+def create_credential(payload: CredentialCreate):
+    try:
+        password = payload.password or generate_password()
+        store_credential(payload.name, payload.username, password)
+        return {"name": payload.name.strip(), "username": payload.username.strip(),
+                "status": "stored", "plaintext_password_returned": False}
+    except (KeyError, ValueError, TypeError) as exc:
+        raise HTTPException(status_code=400, detail="Credential data is invalid.")
+    except Exception:
+        raise HTTPException(status_code=500, detail="Credential could not be stored.")
+
+
+@app.post("/credentials/{name}/retrieve", dependencies=[Depends(require_local_admin)])
+def retrieve(name: str):
+    try:
+        return retrieve_credential(name)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Credential not found.")
+    except ValueError:
+        raise HTTPException(status_code=422, detail="Credential could not be validated or decrypted.")
+    except Exception:
+        raise HTTPException(status_code=500, detail="Credential retrieval failed.")
+
+
+@app.put("/credentials/{name}", dependencies=[Depends(require_local_admin)])
+def update_credential(name: str, payload: CredentialUpdate):
+    if payload.username is None and payload.password is None:
+        raise HTTPException(status_code=400, detail="Provide a username or password.")
+    try:
+        current = retrieve_credential(name)
+        username = payload.username if payload.username is not None else current["username"]
+        password = payload.password if payload.password is not None else current["password"]
+        store_credential(name, username, password)
+        return {"name": name, "username": username, "status": "updated"}
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Credential not found.")
+    except ValueError:
+        raise HTTPException(status_code=422, detail="Credential data is invalid.")
+    except Exception:
+        raise HTTPException(status_code=500, detail="Credential could not be updated.")
+
+
+@app.delete("/credentials/{name}", dependencies=[Depends(require_local_admin)])
+def delete(name: str):
+    try:
+        delete_credential(name)
+        return {"name": name, "status": "deleted"}
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Credential not found.")
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Credential name is invalid.")
+    except Exception:
+        raise HTTPException(status_code=500, detail="Credential could not be deleted.")
+
+
+@app.post("/credentials/{name}/rotate", dependencies=[Depends(require_local_admin)])
+def rotate(name: str):
+    try:
+        old = retrieve_credential(name)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Credential not found.")
+    except Exception:
+        raise HTTPException(status_code=422, detail="Credential could not be validated.")
+
+    new_password = generate_password()
+    database_rotation = name == "postgres_finops_app"
+
+    if database_rotation:
+        try:
+            update_database_password(old["username"], new_password)
+        except Exception:
+            log_credential_access(name, "failure", requester="local-admin",
+                                  operation="credential_rotate", failure_category="database_update_failure")
+            raise HTTPException(status_code=502, detail="Database password update failed.")
+
+    try:
+        store_credential(name, old["username"], new_password)
+    except Exception:
+        if database_rotation:
+            try:
+                update_database_password(old["username"], old["password"])
+            except Exception:
+                log_credential_access(name, "failure", requester="local-admin",
+                                      operation="credential_rotate",
+                                      failure_category="recovery_failure")
+                raise HTTPException(status_code=500, detail="Credential rotation failed and database recovery may be needed.")
+        log_credential_access(name, "failure", requester="local-admin",
+                              operation="credential_rotate", failure_category="storage_write_failure")
+        raise HTTPException(status_code=500, detail="Credential storage update failed.")
+
+    if database_rotation and not verify_database_connection(old["username"], new_password):
+        try:
+            update_database_password(old["username"], old["password"])
+            store_credential(name, old["username"], old["password"])
+        except Exception:
+            log_credential_access(name, "failure", requester="local-admin",
+                                  operation="credential_rotate", failure_category="recovery_failure")
+            raise HTTPException(status_code=500, detail="Rotation verification failed and recovery may be needed.")
+        log_credential_access(name, "failure", requester="local-admin",
+                              operation="credential_rotate", failure_category="database_verification_failure")
+        raise HTTPException(status_code=502, detail="Database verification failed.")
+
+    log_credential_access(name, "success", requester="local-admin",
+                          operation="credential_rotate")
+    return {"name": name, "username": old["username"], "status": "rotated",
+            "plaintext_password_returned": False}
+
+
+@app.get("/audit", dependencies=[Depends(require_local_admin)])
+def audit(limit: int = 200):
+    if limit < 1 or limit > 1000:
+        raise HTTPException(status_code=400, detail="Limit must be between 1 and 1000.")
+    return {"events": read_audit_events(limit)}
+
+
+@app.get("/", response_class=HTMLResponse)
+def interface():
+    return HTMLResponse("""<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport"
+content="width=device-width,initial-scale=1"><title>FinOps Credential Demo</title>
+<style>body{font-family:Segoe UI,Arial,sans-serif;margin:0;background:#f4f7fb;color:#182230}
+header{background:#123b6d;color:white;padding:18px 24px}main{max-width:1100px;margin:24px auto;padding:0 16px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:16px}
+.card{background:white;border:1px solid #dbe3ec;border-radius:8px;padding:16px}
+input,button{width:100%;box-sizing:border-box;padding:9px;margin:6px 0}button{cursor:pointer}
+button.primary{background:#1769aa;color:white;border:0;border-radius:4px}
+pre{max-height:300px;overflow:auto;background:#101828;color:#d7e3f4;padding:12px}
+.status{color:#1769aa;font-weight:600}</style></head><body>
+<header><h1>FinOps Credential Demo</h1></header><main>
+<div class="grid"><section class="card"><h2>Local authorization</h2>
+<button class="primary" id="bootstrap">Initialize demo authentication</button>
+<input id="token" type="password" placeholder="Paste one-time local token" autocomplete="off">
+</section><section class="card"><h2>Credential action</h2>
+<input id="name" placeholder="Credential name"><input id="username" placeholder="Username">
+<input id="password" type="password" placeholder="Optional password" autocomplete="off">
+<button id="create">Create / generate</button><button id="retrieve">Retrieve explicitly</button>
+<button id="rotate">Rotate</button><button id="delete">Delete</button>
+</section><section class="card"><h2>System</h2><button id="health">Health</button>
+<button id="list">List credentials</button><button id="audit">Audit history</button>
+</section></div><section class="card"><h2>Output</h2><p id="status" class="status"></p><pre id="output"></pre>
+</section></main><script>
+const out=document.querySelector('#output'),statusEl=document.querySelector('#status');
+function authHeaders(h={}){const t=document.querySelector('#token').value.trim();if(t)h.Authorization='Bearer '+t;return h}
+async function call(path,options={}){statusEl.textContent='Working...';try{options.headers=authHeaders(options.headers||{});const r=await fetch(path,options);const d=await r.json();out.textContent=JSON.stringify(d,null,2);statusEl.textContent=r.status+' '+(r.ok?'Success':'Failed');}catch(e){out.textContent=e.message;statusEl.textContent='Request failed';}}
+document.querySelector('#bootstrap').onclick=async()=>{statusEl.textContent='Initializing...';try{const r=await fetch('/auth/bootstrap',{method:'POST'});const d=await r.json();if(r.ok&&d.token){document.querySelector('#token').value=d.token;out.textContent='Authentication initialized. Token loaded into this page only; it is not stored in browser storage.';}else{out.textContent=JSON.stringify(d,null,2);}statusEl.textContent=r.status+' '+(r.ok?'Success':'Failed');}catch(e){out.textContent=e.message;statusEl.textContent='Request failed';}};
+document.querySelector('#health').onclick=()=>call('/health');
+document.querySelector('#list').onclick=()=>call('/credentials');
+document.querySelector('#audit').onclick=()=>call('/audit');
+document.querySelector('#create').onclick=()=>{const b={name:document.querySelector('#name').value,username:document.querySelector('#username').value};const p=document.querySelector('#password').value;if(p)b.password=p;call('/credentials',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)})};
+document.querySelector('#retrieve').onclick=()=>call('/credentials/'+encodeURIComponent(document.querySelector('#name').value)+'/retrieve',{method:'POST'});
+document.querySelector('#rotate').onclick=()=>call('/credentials/'+encodeURIComponent(document.querySelector('#name').value)+'/rotate',{method:'POST'});
+document.querySelector('#delete').onclick=()=>call('/credentials/'+encodeURIComponent(document.querySelector('#name').value),{method:'DELETE'});
+</script></body></html>""")

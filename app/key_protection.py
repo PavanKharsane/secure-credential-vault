@@ -13,7 +13,7 @@ def protect_key(key: bytes) -> str:
 
     protected_key = win32crypt.CryptProtectData(
         key,
-        "FinOpsCredentialDemo AES Key",
+        "SecureCredentialVault AES Key",
         None,
         None,
         None,

@@ -28,11 +28,14 @@ class CredentialStoreValidationTest(unittest.TestCase):
             "app.credential_store.CREDENTIAL_FILE",
             self.credentials_file
         )
+        self.initialize_patch = patch("app.credential_store.initialize_storage")
 
         self.storage_patch.start()
         self.file_patch.start()
+        self.initialize_patch.start()
 
     def tearDown(self):
+        self.initialize_patch.stop()
         self.storage_patch.stop()
         self.file_patch.stop()
         self.temp_dir.cleanup()

@@ -79,3 +79,16 @@ For a non-database test credential:
 3. Confirm no plaintext password is returned.
 
 For `postgres_finops_app`, use rotation only after confirming the role permissions and recovery procedure. The endpoint does not run automatically during startup or setup.
+
+## Scenario 8: Share a generic secret with one local application
+
+Use the local administrator bearer token from the demo UI with an HTTP client:
+
+1. `POST /vault/secrets` with `{"name":"payments-api","secret_type":"api_key","values":{"api_key":"<API_KEY>"}}`.
+2. `POST /vault/apps` with `{"name":"billing-service","read_secrets":["payments-api"]}`.
+3. Capture the returned application token once and place it in that application's operating-system-protected secret store. Do not copy it into source code, logs, or this guide.
+4. From the local application, call `GET /v1/secrets/payments-api` with `Authorization: Bearer <APPLICATION_TOKEN>`.
+5. Confirm `GET /v1/secrets` returns only the names/types in that application's scope and a request for an ungranted name returns HTTP 403.
+6. Rotate the token with `POST /vault/apps/billing-service/rotate-token`, then confirm the old token no longer works.
+
+Only a local administrator can create/update/delete secrets or change application scopes. Application tokens are read-only and the service rejects non-loopback clients. This workflow is for a trusted, single-user Windows machine—not a shared host.

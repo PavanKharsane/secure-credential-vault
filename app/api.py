@@ -1,44 +1,98 @@
+import ipaddress
 import time
 from collections import defaultdict, deque
-from typing import Optional
+from contextlib import asynccontextmanager
+from typing import Literal, Optional
 
 from fastapi import Depends, FastAPI, HTTPException, Request
-from fastapi.responses import HTMLResponse
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 from app.audit_logger import log_credential_access, read_audit_events
-from app.auth import bootstrap_token, require_local_admin
+from app.application_access import (
+    create_application,
+    delete_application,
+    list_applications,
+    rotate_application_token,
+    update_application_scopes,
+)
+from app.auth import bootstrap_token, require_application_access, require_local_admin
 from app.credential_store import (
     delete_credential,
+    initialize_storage,
     list_credentials,
     retrieve_credential,
     store_credential,
 )
 from app.database import update_database_password, verify_database_connection
 from app.password_generator import generate_password
+from app.secret_store import (
+    create_secret,
+    delete_secret,
+    list_secrets,
+    retrieve_secret,
+    update_secret,
+)
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    initialize_storage()
+    yield
 
 
 app = FastAPI(
     title="Secure Credential Vault",
     docs_url="/docs",
     redoc_url=None,
+    lifespan=lifespan,
 )
 
 _rate_state: dict[str, deque] = defaultdict(deque)
 
 
+@app.exception_handler(RequestValidationError)
+async def sanitized_validation_error(request: Request, _: RequestValidationError):
+    log_credential_access(
+        "*",
+        "failure",
+        requester="api",
+        operation="request_validation",
+        failure_category="invalid_request",
+    )
+    return JSONResponse(
+        status_code=422,
+        content={"detail": "Request validation failed."},
+    )
+
+
 @app.middleware("http")
-async def local_rate_limit(request: Request, call_next):
-    if request.url.path in {"/auth/bootstrap", "/credentials"} and request.method in {"POST", "PUT"}:
+async def local_access_controls(request: Request, call_next):
+    client = request.client
+    try:
+        is_local = client is not None and ipaddress.ip_address(client.host).is_loopback
+    except ValueError:
+        is_local = client is not None and client.host.lower() == "localhost"
+    if not is_local:
+        return JSONResponse(status_code=403, content={"detail": "Local access only."})
+
+    path = request.url.path
+    is_write = request.method in {"POST", "PUT", "DELETE"}
+    if is_write and (
+        path == "/auth/bootstrap"
+        or path.startswith("/credentials")
+        or path.startswith("/vault/")
+    ):
         client = request.client.host if request.client else "unknown"
         now = time.monotonic()
         window = _rate_state[client]
         while window and now - window[0] > 60:
             window.popleft()
         if len(window) >= 20:
-            log_credential_access("*", "failure", requester=client,
+            log_credential_access("*", "failure", requester=client.host,
                                   operation="rate_limit", failure_category="rate_limited")
-            raise HTTPException(status_code=429, detail="Too many requests.")
+            return JSONResponse(status_code=429, content={"detail": "Too many requests."})
         window.append(now)
     return await call_next(request)
 
@@ -54,9 +108,324 @@ class CredentialUpdate(BaseModel):
     password: Optional[str] = Field(default=None, min_length=1, max_length=4096)
 
 
+class SecretCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=128)
+    secret_type: Literal["database", "api_key", "service", "certificate"]
+    values: dict[str, str] = Field(min_length=1)
+
+
+class SecretUpdate(BaseModel):
+    secret_type: Literal["database", "api_key", "service", "certificate"]
+    values: dict[str, str] = Field(min_length=1)
+
+
+class ApplicationCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=128)
+    read_secrets: list[str] = Field(default_factory=list, max_length=100)
+
+
+class ApplicationScopes(BaseModel):
+    read_secrets: list[str] = Field(max_length=100)
+
+
+def _validate_secret_scopes(read_secrets: list[str]) -> None:
+    known_secrets = {secret["name"] for secret in list_secrets()}
+    if not set(read_secrets).issubset(known_secrets):
+        raise ValueError("Every read scope must reference an existing secret.")
+
+
+def _audit_failure(name: str, requester: str, operation: str, category: str) -> None:
+    log_credential_access(
+        name,
+        "failure",
+        requester=requester,
+        operation=operation,
+        failure_category=category,
+    )
+
+
 @app.get("/health")
 def health():
-    return {"status": "ok", "database_required": True}
+    return {"status": "ok", "database_required": False}
+
+
+@app.post("/vault/secrets")
+def create_vault_secret(
+    payload: SecretCreate,
+    _: str = Depends(require_local_admin),
+):
+    try:
+        create_secret(payload.name, payload.secret_type, payload.values)
+    except FileExistsError as exc:
+        _audit_failure(payload.name, "local-admin", "vault_secret_store", "secret_already_exists")
+        raise HTTPException(status_code=409, detail="Secret already exists.") from exc
+    except (TypeError, ValueError) as exc:
+        _audit_failure(payload.name, "local-admin", "vault_secret_store", "invalid_secret_data")
+        raise HTTPException(status_code=400, detail="Secret data is invalid.") from exc
+    except Exception as exc:
+        _audit_failure(payload.name, "local-admin", "vault_secret_store", "storage_failure")
+        raise HTTPException(status_code=500, detail="Secret could not be stored.") from exc
+    log_credential_access(
+        payload.name,
+        "success",
+        requester="local-admin",
+        operation="vault_secret_store",
+    )
+    return {"name": payload.name.strip(), "secret_type": payload.secret_type, "status": "stored"}
+
+
+@app.get("/vault/secrets")
+def vault_secrets(_: str = Depends(require_local_admin)):
+    try:
+        return {"secrets": list_secrets()}
+    except Exception as exc:
+        _audit_failure("*", "local-admin", "vault_secret_list", "storage_failure")
+        raise HTTPException(status_code=500, detail="Secret metadata could not be loaded.") from exc
+
+
+@app.get("/vault/secrets/{name}")
+def vault_secret(name: str, _: str = Depends(require_local_admin)):
+    try:
+        secret = retrieve_secret(name)
+    except KeyError as exc:
+        _audit_failure(name, "local-admin", "vault_secret_retrieve", "secret_not_found")
+        raise HTTPException(status_code=404, detail="Secret not found.") from exc
+    except ValueError as exc:
+        _audit_failure(name, "local-admin", "vault_secret_retrieve", "invalid_secret_data")
+        raise HTTPException(status_code=422, detail="Secret could not be validated or decrypted.") from exc
+    except Exception as exc:
+        _audit_failure(name, "local-admin", "vault_secret_retrieve", "storage_failure")
+        raise HTTPException(status_code=500, detail="Secret retrieval failed.") from exc
+    log_credential_access(
+        name,
+        "success",
+        requester="local-admin",
+        operation="vault_secret_retrieve",
+    )
+    return secret
+
+
+@app.put("/vault/secrets/{name}")
+def update_vault_secret(
+    name: str,
+    payload: SecretUpdate,
+    _: str = Depends(require_local_admin),
+):
+    try:
+        update_secret(name, payload.secret_type, payload.values)
+    except KeyError as exc:
+        _audit_failure(name, "local-admin", "vault_secret_update", "secret_not_found")
+        raise HTTPException(status_code=404, detail="Secret not found.") from exc
+    except (TypeError, ValueError) as exc:
+        _audit_failure(name, "local-admin", "vault_secret_update", "invalid_secret_data")
+        raise HTTPException(status_code=400, detail="Secret data is invalid.") from exc
+    except Exception as exc:
+        _audit_failure(name, "local-admin", "vault_secret_update", "storage_failure")
+        raise HTTPException(status_code=500, detail="Secret could not be stored.") from exc
+    log_credential_access(
+        name,
+        "success",
+        requester="local-admin",
+        operation="vault_secret_update",
+    )
+    return {"name": name, "secret_type": payload.secret_type, "status": "updated"}
+
+
+@app.delete("/vault/secrets/{name}")
+def remove_vault_secret(name: str, _: str = Depends(require_local_admin)):
+    try:
+        delete_secret(name)
+    except KeyError as exc:
+        _audit_failure(name, "local-admin", "vault_secret_delete", "secret_not_found")
+        raise HTTPException(status_code=404, detail="Secret not found.") from exc
+    except ValueError as exc:
+        _audit_failure(name, "local-admin", "vault_secret_delete", "invalid_secret_name")
+        raise HTTPException(status_code=400, detail="Secret name is invalid.") from exc
+    except Exception as exc:
+        _audit_failure(name, "local-admin", "vault_secret_delete", "storage_failure")
+        raise HTTPException(status_code=500, detail="Secret could not be deleted.") from exc
+    log_credential_access(
+        name,
+        "success",
+        requester="local-admin",
+        operation="vault_secret_delete",
+    )
+    return {"name": name, "status": "deleted"}
+
+
+@app.post("/vault/apps")
+def create_vault_application(
+    payload: ApplicationCreate,
+    _: str = Depends(require_local_admin),
+):
+    try:
+        _validate_secret_scopes(payload.read_secrets)
+        token, application = create_application(payload.name, payload.read_secrets)
+    except FileExistsError as exc:
+        _audit_failure(payload.name, "local-admin", "application_create", "application_already_exists")
+        raise HTTPException(status_code=409, detail="Application already exists.") from exc
+    except (TypeError, ValueError) as exc:
+        _audit_failure(payload.name, "local-admin", "application_create", "invalid_application_data")
+        raise HTTPException(status_code=400, detail="Application data or secret scopes are invalid.") from exc
+    except Exception as exc:
+        _audit_failure(payload.name, "local-admin", "application_create", "registry_failure")
+        raise HTTPException(status_code=500, detail="Application could not be created.") from exc
+    log_credential_access(
+        payload.name,
+        "success",
+        requester="local-admin",
+        operation="application_create",
+    )
+    return {
+        **application,
+        "token": token,
+        "warning": "This token is shown once. Store it securely and never commit it.",
+    }
+
+
+@app.get("/vault/apps")
+def vault_applications(_: str = Depends(require_local_admin)):
+    try:
+        return {"applications": list_applications()}
+    except Exception as exc:
+        _audit_failure("*", "local-admin", "application_list", "registry_failure")
+        raise HTTPException(status_code=500, detail="Application metadata could not be loaded.") from exc
+
+
+@app.put("/vault/apps/{name}")
+def update_vault_application(
+    name: str,
+    payload: ApplicationScopes,
+    _: str = Depends(require_local_admin),
+):
+    try:
+        _validate_secret_scopes(payload.read_secrets)
+        application = update_application_scopes(name, payload.read_secrets)
+    except KeyError as exc:
+        _audit_failure(name, "local-admin", "application_scopes_update", "application_not_found")
+        raise HTTPException(status_code=404, detail="Application not found.") from exc
+    except (TypeError, ValueError) as exc:
+        _audit_failure(name, "local-admin", "application_scopes_update", "invalid_application_scopes")
+        raise HTTPException(status_code=400, detail="Application scopes are invalid.") from exc
+    except Exception as exc:
+        _audit_failure(name, "local-admin", "application_scopes_update", "registry_failure")
+        raise HTTPException(status_code=500, detail="Application scopes could not be updated.") from exc
+    log_credential_access(
+        name,
+        "success",
+        requester="local-admin",
+        operation="application_scopes_update",
+    )
+    return application
+
+
+@app.post("/vault/apps/{name}/rotate-token")
+def rotate_vault_application_token(name: str, _: str = Depends(require_local_admin)):
+    try:
+        token = rotate_application_token(name)
+    except KeyError as exc:
+        _audit_failure(name, "local-admin", "application_token_rotate", "application_not_found")
+        raise HTTPException(status_code=404, detail="Application not found.") from exc
+    except Exception as exc:
+        _audit_failure(name, "local-admin", "application_token_rotate", "registry_failure")
+        raise HTTPException(status_code=500, detail="Application token could not be rotated.") from exc
+    log_credential_access(
+        name,
+        "success",
+        requester="local-admin",
+        operation="application_token_rotate",
+    )
+    return {"name": name, "token": token, "warning": "This token is shown once. Store it securely."}
+
+
+@app.delete("/vault/apps/{name}")
+def revoke_vault_application(name: str, _: str = Depends(require_local_admin)):
+    try:
+        delete_application(name)
+    except KeyError as exc:
+        _audit_failure(name, "local-admin", "application_revoke", "application_not_found")
+        raise HTTPException(status_code=404, detail="Application not found.") from exc
+    except Exception as exc:
+        _audit_failure(name, "local-admin", "application_revoke", "registry_failure")
+        raise HTTPException(status_code=500, detail="Application access could not be revoked.") from exc
+    log_credential_access(
+        name,
+        "success",
+        requester="local-admin",
+        operation="application_revoke",
+    )
+    return {"name": name, "status": "revoked"}
+
+
+@app.get("/v1/secrets")
+def application_secrets(application: dict = Depends(require_application_access)):
+    try:
+        allowed = set(application["read_secrets"])
+        secrets_for_app = [
+            secret for secret in list_secrets() if secret["name"] in allowed
+        ]
+    except Exception as exc:
+        _audit_failure(
+            "*",
+            application["name"],
+            "application_secret_list",
+            "storage_failure",
+        )
+        raise HTTPException(status_code=500, detail="Application secret metadata could not be loaded.") from exc
+    log_credential_access(
+        "*",
+        "success",
+        requester=application["name"],
+        operation="application_secret_list",
+    )
+    return {"secrets": secrets_for_app}
+
+
+@app.get("/v1/secrets/{name}")
+def application_secret(name: str, application: dict = Depends(require_application_access)):
+    if name not in application["read_secrets"]:
+        log_credential_access(
+            name,
+            "failure",
+            requester=application["name"],
+            operation="application_secret_read",
+            failure_category="scope_denied",
+        )
+        raise HTTPException(status_code=403, detail="Application is not authorized for this secret.")
+
+    try:
+        secret = retrieve_secret(name)
+    except KeyError as exc:
+        _audit_failure(
+            name,
+            application["name"],
+            "application_secret_read",
+            "secret_not_found",
+        )
+        raise HTTPException(status_code=404, detail="Secret not found.") from exc
+    except ValueError as exc:
+        _audit_failure(
+            name,
+            application["name"],
+            "application_secret_read",
+            "invalid_secret_data",
+        )
+        raise HTTPException(status_code=422, detail="Secret could not be validated or decrypted.") from exc
+    except Exception as exc:
+        _audit_failure(
+            name,
+            application["name"],
+            "application_secret_read",
+            "storage_failure",
+        )
+        raise HTTPException(status_code=500, detail="Secret retrieval failed.") from exc
+    log_credential_access(
+        name,
+        "success",
+        requester=application["name"],
+        operation="application_secret_read",
+    )
+    return secret
 
 
 @app.post("/auth/bootstrap")

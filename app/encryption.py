@@ -9,7 +9,11 @@ def generate_encryption_key() -> bytes:
     return AESGCM.generate_key(bit_length=256)
 
 
-def encrypt_data(key: bytes, plaintext: str) -> str:
+def encrypt_data(
+    key: bytes,
+    plaintext: str,
+    associated_data: bytes | None = None,
+) -> str:
     """Encrypt plaintext using AES-256-GCM."""
 
     if len(key) != 32:
@@ -22,7 +26,7 @@ def encrypt_data(key: bytes, plaintext: str) -> str:
     ciphertext = aesgcm.encrypt(
         nonce,
         plaintext.encode("utf-8"),
-        None
+        associated_data,
     )
 
     encrypted_data = nonce + ciphertext
@@ -30,7 +34,11 @@ def encrypt_data(key: bytes, plaintext: str) -> str:
     return base64.b64encode(encrypted_data).decode("utf-8")
 
 
-def decrypt_data(key: bytes, encrypted_data: str) -> str:
+def decrypt_data(
+    key: bytes,
+    encrypted_data: str,
+    associated_data: bytes | None = None,
+) -> str:
     """Decrypt AES-256-GCM encrypted data."""
 
     if len(key) != 32:
@@ -55,7 +63,7 @@ def decrypt_data(key: bytes, encrypted_data: str) -> str:
     plaintext = aesgcm.decrypt(
         nonce,
         ciphertext,
-        None
+        associated_data,
     )
 
     return plaintext.decode("utf-8")

@@ -13,6 +13,7 @@ This is an initial demonstration, not a production-certified secrets system. It 
 - AES-256-GCM encrypts stored passwords.
 - Windows DPAPI protects the 32-byte AES key and authentication token.
 - Credentials are stored in `storage/credentials.json`.
+- Generic application secrets are stored encrypted in `storage/secrets.json`; `storage/applications.json` contains application scopes and token hashes, not plaintext tokens.
 - Rotating audit JSON lines are written to `logs/credential_audit.log`.
 - PostgreSQL uses the existing `finops_app` account for application connections.
 
@@ -20,8 +21,8 @@ This is an initial demonstration, not a production-certified secrets system. It 
 
 - Windows 10/11
 - Python 3.11 or 3.12
-- PostgreSQL with the existing `finops_demo` database
-- Existing `finops_app` account and `public.credential_access_demo` table
+- PostgreSQL with the existing `finops_demo` database only for the legacy database integration
+- Existing `finops_app` account and `public.credential_access_demo` table only for that integration
 
 ## Installation
 
@@ -79,6 +80,47 @@ Authorization: Bearer <token>
 - `GET /audit?limit=200` — sanitized audit events
 
 Interactive API docs are available at `http://127.0.0.1:8000/docs`.
+
+## Generic vault access for local applications
+
+The generic vault stores string fields for `database`, `api_key`, `service`, and `certificate` secrets. Each secret's values (including PEM certificate/private-key text) are encrypted together with AES-256-GCM. The secret name and type are authenticated as encryption metadata. Secret values are limited to 1 MiB and 64 fields; field names and secret type remain visible in local metadata.
+
+Only the local administrator token can create, update, retrieve, or delete secrets and manage application access. Store a secret with `POST /vault/secrets`:
+
+```json
+{
+  "name": "payments-api",
+  "secret_type": "api_key",
+  "values": {
+    "api_key": "<API_KEY>",
+    "base_url": "https://api.example.test"
+  }
+}
+```
+
+Create a separate read-only identity for each application with `POST /vault/apps`:
+
+```json
+{
+  "name": "billing-service",
+  "read_secrets": ["payments-api"]
+}
+```
+
+The response contains the application's bearer token once. The registry stores only its SHA-256 hash. Tokens do not expire automatically, so rotate or revoke them when access changes or a token may be exposed. Put the token in an operating-system-protected secret store used by that application; never commit it, log it, or reuse the administrator token.
+
+Any local application using any HTTP client can call:
+
+```text
+GET http://127.0.0.1:8000/v1/secrets/payments-api
+Authorization: Bearer <APPLICATION_TOKEN>
+```
+
+The response contains the secret type and decrypted string fields. `GET /v1/secrets` lists only names and types granted to that application. Tokens are read-only and scoped to exact secret names: they cannot list other secrets or call administrator routes. Administrators can change scopes with `PUT /vault/apps/{name}`, invalidate a token with `POST /vault/apps/{name}/rotate-token`, and revoke an application with `DELETE /vault/apps/{name}`. Scope changes and revocation take effect on the next request.
+
+The generic vault is separate from the legacy `/credentials` store. Existing PostgreSQL credential routes and rotation remain unchanged, but their records are not automatically exposed to application tokens; add an equivalent generic secret and grant its name to an application when it needs access.
+
+This is a **single-user, same-machine integration**: the service rejects non-loopback clients and `main.py` binds to `127.0.0.1`. The unauthenticated, one-time `/auth/bootstrap` endpoint allows the first local caller to initialize the administrator token, so run and initialize it only on a dedicated trusted machine—not a shared Windows host. It is not a network secrets service or a production substitute for a managed vault/identity provider. Applications sharing the same Windows account still share that account's trust boundary; an administrator or malware running as that user can access process memory and DPAPI-protected data. Do not expose the server on a network interface.
 
 ## Tests
 

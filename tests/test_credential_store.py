@@ -1,15 +1,17 @@
 
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from app.credential_store import (
     load_credentials,
     store_credential,
     retrieve_credential,
-    initialize_storage,
+    initialize_storage as initialize_storage_actual,
 )
 
 
@@ -26,6 +28,7 @@ class CredentialStoreTest(unittest.TestCase):
             patch("app.credential_store.STORAGE_DIR", self.storage_path),
             patch("app.credential_store.CREDENTIAL_FILE", self.credentials_file),
             patch("app.credential_store.KEY_FILE", self.key_file),
+            patch("app.credential_store.initialize_storage"),
         ]
 
         self.patchers = patchers
@@ -40,10 +43,29 @@ class CredentialStoreTest(unittest.TestCase):
         self.temp_dir.cleanup()
 
     def test_storage_files_are_created(self):
-        initialize_storage()
+        with (
+            patch("app.credential_store._SECURED_STORAGE_PATHS", set()),
+            patch(
+                "app.credential_store.subprocess.run",
+                return_value=SimpleNamespace(returncode=0),
+            ) as mock_run,
+        ):
+            initialize_storage_actual()
 
         self.assertTrue(self.storage_path.exists())
         self.assertTrue(self.storage_path.is_dir())
+        if os.name == "nt":
+            self.assertEqual(mock_run.call_count, 3)
+
+    @unittest.skipUnless(os.name == "nt", "Windows ACL behavior")
+    def test_storage_acl_failure_is_not_silently_ignored(self):
+        with (
+            patch("app.credential_store._SECURED_STORAGE_PATHS", set()),
+            patch("app.credential_store.subprocess.run", return_value=SimpleNamespace(returncode=1)),
+            patch.dict(os.environ, {"USERNAME": "test-user"}),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "permissions could not be restricted"):
+                initialize_storage_actual()
 
     @patch("app.credential_store.encrypt_data")
     @patch("app.credential_store.generate_encryption_key")

@@ -3,6 +3,7 @@ import os
 import tempfile
 import json
 import re
+import subprocess
 import threading
 from pathlib import Path
 
@@ -18,22 +19,54 @@ STORAGE_DIR = BASE_DIR / "storage"
 CREDENTIAL_FILE = STORAGE_DIR / "credentials.json"
 KEY_FILE = STORAGE_DIR / "encryption_key.dpapi"
 WRITE_LOCK = threading.RLock()
+_STORAGE_ACL_LOCK = threading.Lock()
+_SECURED_STORAGE_PATHS: set[str] = set()
 NAME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 
 
 def initialize_storage():
     STORAGE_DIR.mkdir(parents=True, exist_ok=True)
-    try:
-        if os.name == "nt":
-            import subprocess
-            subprocess.run(
-                ["icacls", str(STORAGE_DIR), "/inheritance:r",
-                 "/grant:r", f"{os.getenv('USERNAME', 'CURRENT_USER')}:(OI)(CI)F"],
-                check=False,
-                capture_output=True,
-            )
-    except Exception:
-        pass
+    if os.name != "nt":
+        return
+
+    storage_path = str(STORAGE_DIR.resolve())
+    with _STORAGE_ACL_LOCK:
+        if storage_path in _SECURED_STORAGE_PATHS:
+            return
+
+        username = os.environ.get("USERNAME")
+        if not username:
+            raise RuntimeError("Windows account could not be identified for storage permissions.")
+        domain = os.environ.get("USERDOMAIN")
+        principal = f"{domain}\\{username}" if domain else username
+
+        commands = [
+            ["icacls", str(STORAGE_DIR), "/reset", "/T", "/C"],
+            [
+                "icacls",
+                str(STORAGE_DIR),
+                "/inheritance:r",
+                "/grant:r",
+                f"{principal}:(OI)(CI)F",
+                "/T",
+                "/C",
+            ],
+            ["icacls", str(STORAGE_DIR), "/grant", f"{principal}:F", "/T", "/C"],
+        ]
+        try:
+            for command in commands:
+                result = subprocess.run(
+                    command,
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                )
+                if result.returncode != 0:
+                    raise RuntimeError("Vault storage permissions could not be restricted.")
+        except OSError as exc:
+            raise RuntimeError("Vault storage permissions could not be restricted.") from exc
+
+        _SECURED_STORAGE_PATHS.add(storage_path)
 
 
 def validate_name(name: str) -> str:

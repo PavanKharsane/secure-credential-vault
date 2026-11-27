@@ -17,6 +17,7 @@ class AuditAndStoreTest(unittest.TestCase):
             patch("app.credential_store.STORAGE_DIR", self.storage),
             patch("app.credential_store.CREDENTIAL_FILE", self.storage / "credentials.json"),
             patch("app.credential_store.KEY_FILE", self.storage / "encryption_key.dpapi"),
+            patch("app.credential_store.initialize_storage"),
         ]
         for patcher in self.patches:
             patcher.start()

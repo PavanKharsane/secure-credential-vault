@@ -20,6 +20,14 @@ class ApiTest(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["status"], "ok")
 
+    def test_interface_exposes_sensitive_output_controls(self):
+        response = self.client.get("/")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn('id="forget-token"', response.text)
+        self.assertIn('id="clear-output"', response.text)
+        self.assertIn("Retrieved passwords clear from this view after 30 seconds.", response.text)
+
     def test_unauthorized_credentials_denied(self):
         with patch("app.auth.AUTH_FILE") as auth_file:
             auth_file.exists.return_value = True

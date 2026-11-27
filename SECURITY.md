@@ -37,6 +37,7 @@ Out of scope or explicitly not protected:
 - Constant-time API token comparison
 - Local loopback binding
 - Bearer authentication for administrative endpoints
+- Retrieved passwords are removed from the web output after 30 seconds, with a manual clear control
 - Rotating audit file with 5 MB files and 5 backups
 - Parameterized database reads and safely quoted DDL identifiers/literals
 - Least-privileged application database account
@@ -61,6 +62,7 @@ The database rotation endpoint updates PostgreSQL only for `postgres_finops_app`
 
 - Localhost is not a strong network trust boundary.
 - Local API token handling depends on DPAPI and the Windows user context.
+- Clearing a secret from the web page does not guarantee erasure from browser or process memory.
 - Concurrent external file modification is not a cryptographic ownership mechanism.
 - Audit log files inherit process/ACL behavior and should be reviewed on shared hosts.
 - PostgreSQL password rotation requires adequate account privileges and may require a role-specific implementation.

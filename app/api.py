@@ -204,7 +204,7 @@ def audit(limit: int = 200):
 def interface():
     return HTMLResponse("""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport"
-content="width=device-width,initial-scale=1"><title>FinOps Credential Demo</title>
+content="width=device-width,initial-scale=1"><title>Secure Credential Vault</title>
 <style>body{font-family:Segoe UI,Arial,sans-serif;margin:0;background:#f4f7fb;color:#182230}
 header{background:#123b6d;color:white;padding:18px 24px}main{max-width:1100px;margin:24px auto;padding:0 16px}
 .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:16px}
@@ -213,10 +213,11 @@ input,button{width:100%;box-sizing:border-box;padding:9px;margin:6px 0}button{cu
 button.primary{background:#1769aa;color:white;border:0;border-radius:4px}
 pre{max-height:300px;overflow:auto;background:#101828;color:#d7e3f4;padding:12px}
 .status{color:#1769aa;font-weight:600}</style></head><body>
-<header><h1>FinOps Credential Demo</h1></header><main>
+<header><h1>Secure Credential Vault</h1></header><main>
 <div class="grid"><section class="card"><h2>Local authorization</h2>
 <button class="primary" id="bootstrap">Initialize demo authentication</button>
 <input id="token" type="password" placeholder="Paste one-time local token" autocomplete="off">
+<button id="forget-token">Forget token</button>
 </section><section class="card"><h2>Credential action</h2>
 <input id="name" placeholder="Credential name"><input id="username" placeholder="Username">
 <input id="password" type="password" placeholder="Optional password" autocomplete="off">
@@ -224,16 +225,83 @@ pre{max-height:300px;overflow:auto;background:#101828;color:#d7e3f4;padding:12px
 <button id="rotate">Rotate</button><button id="delete">Delete</button>
 </section><section class="card"><h2>System</h2><button id="health">Health</button>
 <button id="list">List credentials</button><button id="audit">Audit history</button>
-</section></div><section class="card"><h2>Output</h2><p id="status" class="status"></p><pre id="output"></pre>
+</section></div><section class="card"><h2>Output</h2>
+<p>Retrieved passwords clear from this view after 30 seconds. This does not erase browser or process memory.</p>
+<button id="clear-output">Clear output and password field</button>
+<p id="status" class="status"></p><pre id="output"></pre>
 </section></main><script>
 const out=document.querySelector('#output'),statusEl=document.querySelector('#status');
-function authHeaders(h={}){const t=document.querySelector('#token').value.trim();if(t)h.Authorization='Bearer '+t;return h}
-async function call(path,options={}){statusEl.textContent='Working...';try{options.headers=authHeaders(options.headers||{});const r=await fetch(path,options);const d=await r.json();out.textContent=JSON.stringify(d,null,2);statusEl.textContent=r.status+' '+(r.ok?'Success':'Failed');}catch(e){out.textContent=e.message;statusEl.textContent='Request failed';}}
-document.querySelector('#bootstrap').onclick=async()=>{statusEl.textContent='Initializing...';try{const r=await fetch('/auth/bootstrap',{method:'POST'});const d=await r.json();if(r.ok&&d.token){document.querySelector('#token').value=d.token;out.textContent='Authentication initialized. Token loaded into this page only; it is not stored in browser storage.';}else{out.textContent=JSON.stringify(d,null,2);}statusEl.textContent=r.status+' '+(r.ok?'Success':'Failed');}catch(e){out.textContent=e.message;statusEl.textContent='Request failed';}};
+let secretClearTimer;
+let outputRevision=0;
+function clearOutput(){window.clearTimeout(secretClearTimer);secretClearTimer=undefined;out.textContent='';outputRevision+=1;return outputRevision}
+function authHeaders(headers={}){const token=document.querySelector('#token').value.trim();if(token)headers.Authorization='Bearer '+token;return headers}
+async function call(path,options={}){
+  const revision=clearOutput();
+  statusEl.textContent='Working...';
+  try{
+    options.headers=authHeaders(options.headers||{});
+    const response=await fetch(path,options);
+    const data=await response.json();
+    if(revision!==outputRevision)return;
+    out.textContent=JSON.stringify(data,null,2);
+    statusEl.textContent=response.status+' '+(response.ok?'Success':'Failed');
+    if(response.ok&&path.endsWith('/retrieve')&&typeof data.password==='string'){
+      secretClearTimer=window.setTimeout(()=>{
+        clearOutput();
+        statusEl.textContent='Retrieved output cleared';
+      },30000);
+    }
+  }catch(error){
+    if(revision!==outputRevision)return;
+    out.textContent=error.message;
+    statusEl.textContent='Request failed';
+  }
+}
+document.querySelector('#bootstrap').onclick=async()=>{
+  const revision=clearOutput();
+  statusEl.textContent='Initializing...';
+  try{
+    const response=await fetch('/auth/bootstrap',{method:'POST'});
+    const data=await response.json();
+    if(revision!==outputRevision)return;
+    if(response.ok&&data.token){
+      document.querySelector('#token').value=data.token;
+      out.textContent='Authentication initialized. Token loaded into this page only; it is not stored in browser storage.';
+    }else{
+      out.textContent=JSON.stringify(data,null,2);
+    }
+    statusEl.textContent=response.status+' '+(response.ok?'Success':'Failed');
+  }catch(error){
+    if(revision!==outputRevision)return;
+    out.textContent=error.message;
+    statusEl.textContent='Request failed';
+  }
+};
+document.querySelector('#forget-token').onclick=()=>{
+  document.querySelector('#token').value='';
+  clearOutput();
+  statusEl.textContent='Token and output cleared';
+};
+document.querySelector('#clear-output').onclick=()=>{
+  clearOutput();
+  document.querySelector('#password').value='';
+  statusEl.textContent='Output and password field cleared';
+};
 document.querySelector('#health').onclick=()=>call('/health');
 document.querySelector('#list').onclick=()=>call('/credentials');
 document.querySelector('#audit').onclick=()=>call('/audit');
-document.querySelector('#create').onclick=()=>{const b={name:document.querySelector('#name').value,username:document.querySelector('#username').value};const p=document.querySelector('#password').value;if(p)b.password=p;call('/credentials',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)})};
+document.querySelector('#create').onclick=()=>{
+  const passwordField=document.querySelector('#password');
+  const payload={name:document.querySelector('#name').value,username:document.querySelector('#username').value};
+  if(passwordField.value)payload.password=passwordField.value;
+  const request=call('/credentials',{
+    method:'POST',
+    headers:{'Content-Type':'application/json'},
+    body:JSON.stringify(payload)
+  });
+  passwordField.value='';
+  return request;
+};
 document.querySelector('#retrieve').onclick=()=>call('/credentials/'+encodeURIComponent(document.querySelector('#name').value)+'/retrieve',{method:'POST'});
 document.querySelector('#rotate').onclick=()=>call('/credentials/'+encodeURIComponent(document.querySelector('#name').value)+'/rotate',{method:'POST'});
 document.querySelector('#delete').onclick=()=>call('/credentials/'+encodeURIComponent(document.querySelector('#name').value),{method:'DELETE'});

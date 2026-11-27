@@ -58,6 +58,8 @@ Open `http://127.0.0.1:8000`. The API is bound to the loopback interface only.
 
 On first use, select **Initialize demo authentication** in the web interface. The API creates a 256-bit random token, DPAPI-protects it, and returns it once. The web page holds it in JavaScript memory only; it is not written to browser storage. On later starts, paste the token retained in a secure local password manager. Never log or commit the token.
 
+Use **Forget token** to clear the token from the page. Retrieved passwords are cleared from the output view after 30 seconds; **Clear output and password field** clears them sooner. These controls clear the visible page values only and do not guarantee erasure from browser or process memory.
+
 API calls use:
 
 ```text

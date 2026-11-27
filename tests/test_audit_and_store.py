@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from app.audit_logger import log_credential_access, read_audit_events
+from app.audit_logger import log_credential_access, logger, read_audit_events
 from app.credential_store import delete_credential, list_credentials, store_credential
 
 
@@ -56,6 +56,33 @@ class AuditAndStoreTest(unittest.TestCase):
         serialized = json.dumps(events)
         self.assertNotIn("password=", serialized)
         self.assertIn("credential_retrieve", serialized)
+
+    def test_audit_fields_are_sanitized_and_failure_status_is_normalized(self):
+        with patch.object(logger, "info") as mock_info:
+            log_credential_access(
+                "../db\n",
+                "unexpected",
+                requester="remote\nuser",
+                operation="x" * 80,
+            )
+
+        event = json.loads(mock_info.call_args.args[0])
+        self.assertEqual(event["credential"], ".._db_")
+        self.assertEqual(event["requester"], "remote_user")
+        self.assertEqual(event["status"], "failure")
+        self.assertEqual(event["operation"], "x" * 64)
+
+    def test_audit_reader_skips_malformed_and_non_object_lines(self):
+        audit_file = self.storage / "audit.jsonl"
+        audit_file.write_text(
+            '{"event":"old"}\nnot-json\n[]\n{"event":"new"}\n',
+            encoding="utf-8",
+        )
+
+        with patch("app.audit_logger.AUDIT_LOG_FILE", audit_file):
+            events = read_audit_events(10)
+
+        self.assertEqual(events, [{"event": "new"}, {"event": "old"}])
 
     def test_invalid_name_is_rejected(self):
         with self.assertRaises(ValueError):

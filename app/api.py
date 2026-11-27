@@ -90,7 +90,7 @@ async def local_access_controls(request: Request, call_next):
         while window and now - window[0] > 60:
             window.popleft()
         if len(window) >= 20:
-            log_credential_access("*", "failure", requester=client.host,
+            log_credential_access("*", "failure", requester=client,
                                   operation="rate_limit", failure_category="rate_limited")
             return JSONResponse(status_code=429, content={"detail": "Too many requests."})
         window.append(now)

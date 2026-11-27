@@ -5,6 +5,7 @@ from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
+import app.api as api
 from app.api import app
 from app.auth import require_application_access, require_local_admin
 
@@ -12,10 +13,12 @@ from app.auth import require_application_access, require_local_admin
 class ApiTest(unittest.TestCase):
 
     def setUp(self):
+        api._rate_state.clear()
         self.client = TestClient(app, client=("127.0.0.1", 8000))
 
     def tearDown(self):
         app.dependency_overrides.clear()
+        api._rate_state.clear()
 
     def test_health_is_public_and_local(self):
         response = self.client.get("/health")
@@ -34,6 +37,29 @@ class ApiTest(unittest.TestCase):
         response = remote_client.get("/health")
 
         self.assertEqual(response.status_code, 403)
+
+    def test_write_rate_limit_returns_429(self):
+        client = TestClient(
+            app,
+            client=("127.0.0.1", 8000),
+            raise_server_exceptions=False,
+        )
+        with (
+            patch("app.api.log_credential_access"),
+            patch("app.auth.log_credential_access"),
+        ):
+            for _ in range(20):
+                client.post(
+                    "/credentials",
+                    json={"name": "test", "username": "test"},
+                )
+            response = client.post(
+                "/credentials",
+                json={"name": "test", "username": "test"},
+            )
+
+        self.assertEqual(response.status_code, 429)
+        self.assertEqual(response.json()["detail"], "Too many requests.")
 
     def test_interface_exposes_sensitive_output_controls(self):
         response = self.client.get("/")
